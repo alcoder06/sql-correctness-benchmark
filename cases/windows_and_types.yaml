@@ -1,0 +1,142 @@
+- id: "04-window-frame-default"
+  title: "Running total with the default window frame"
+  failure_class: "RANGE vs ROWS"
+  task: |
+    Show delivered orders in date order with a running total of order value. Each row
+    must include its own order and every earlier one, and nothing else.
+  reference: |
+    WITH order_totals AS (
+        SELECT o.order_id,
+               DATE(o.order_ts) AS order_date,
+               SUM(i.quantity * i.unit_price) AS order_total
+        FROM orders o
+        JOIN order_items i ON i.order_id = o.order_id
+        WHERE o.status = 'delivered'
+        GROUP BY o.order_id, DATE(o.order_ts)
+    )
+    SELECT order_id,
+           order_date,
+           order_total,
+           SUM(order_total) OVER (
+               ORDER BY order_date, order_id
+               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+           ) AS running_total
+    FROM order_totals
+    ORDER BY order_date, order_id;
+  variants:
+    - sql: |
+        WITH order_totals AS (
+            SELECT o.order_id,
+                   DATE(o.order_ts) AS order_date,
+                   SUM(i.quantity * i.unit_price) AS order_total
+            FROM orders o
+            JOIN order_items i ON i.order_id = o.order_id
+            WHERE o.status = 'delivered'
+            GROUP BY o.order_id, DATE(o.order_ts)
+        )
+        SELECT order_id,
+               order_date,
+               order_total,
+               SUM(order_total) OVER (ORDER BY order_date) AS running_total
+        FROM order_totals
+        ORDER BY order_date, order_id;
+      why_wrong: |
+        Orders 1002 and 1003 both fall on 2026-01-15, and both report the same running
+        total — each includes the other.
+
+        Omitting the frame does not mean "no frame". The default is
+        RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, and RANGE is defined over
+        ORDER BY *values*, not row positions. Every row whose order_date equals the
+        current row's date is inside the frame, so tied rows see each other and each
+        gets the total for the whole day.
+
+        ROWS counts positions instead, so the frame stops at the current row exactly
+        as the requirement describes.
+
+        This is the single most under-known default in SQL. The query is correct on
+        any dataset with no ties in the ORDER BY column, which usually means it is
+        correct in development on a small sample and wrong in production the first
+        time two events land on the same day. Ordering by a unique tiebreaker as well
+        — here order_id — makes the intent explicit and removes the ambiguity even
+        before the frame is specified.
+
+- id: "09-integer-division"
+  title: "Ratio of two integer columns"
+  failure_class: "integer division"
+  task: |
+    What share of all units sold does each product account for, as a fraction?
+  reference: |
+    SELECT i.product_id,
+           SUM(i.quantity) AS units,
+           ROUND(1.0 * SUM(i.quantity) / (SELECT SUM(quantity) FROM order_items), 4)
+               AS share
+    FROM order_items i
+    GROUP BY i.product_id
+    ORDER BY i.product_id;
+  variants:
+    - sql: |
+        SELECT i.product_id,
+               SUM(i.quantity) AS units,
+               ROUND(SUM(i.quantity) / (SELECT SUM(quantity) FROM order_items), 4)
+                   AS share
+        FROM order_items i
+        GROUP BY i.product_id
+        ORDER BY i.product_id;
+      why_wrong: |
+        Every share comes back as 0.
+
+        quantity is INTEGER, so SUM(quantity) is an integer, and dividing one integer
+        by another performs integer division: the fractional part is truncated, not
+        rounded. Since no single product accounts for the whole dataset, every
+        numerator is smaller than the denominator, and every result truncates to zero.
+        ROUND then dutifully rounds zero to four decimal places.
+
+        Multiplying by 1.0 promotes the numerator to floating point and the division
+        follows. Casting either operand works; what does not work is casting the
+        result, because by then the information is gone.
+
+        The reason this is worth a case of its own is that the failure is loud on this
+        data and near-silent on other data. When ratios happen to exceed one — a
+        year-on-year comparison, a ratio of totals where the numerator is larger —
+        integer division returns 1, or 2, and those look like real answers. A column
+        of zeros invites investigation; a column of small integers does not.
+
+- id: "10-between-on-timestamps"
+  title: "BETWEEN over a date range on a timestamp column"
+  failure_class: "half-open interval"
+  task: |
+    List the delivered orders placed in January 2026.
+  reference: |
+    SELECT order_id, order_ts
+    FROM orders
+    WHERE status = 'delivered'
+      AND order_ts >= '2026-01-01'
+      AND order_ts <  '2026-02-01'
+    ORDER BY order_id;
+  variants:
+    - sql: |
+        SELECT order_id, order_ts
+        FROM orders
+        WHERE status = 'delivered'
+          AND order_ts BETWEEN '2026-01-01' AND '2026-01-31'
+        ORDER BY order_id;
+      why_wrong: |
+        Order 1006 is missing. It was placed on 2026-01-31 at 14:20, and the upper
+        bound '2026-01-31' compares as '2026-01-31 00:00:00'. Everything after
+        midnight on the last day of the range falls outside it.
+
+        BETWEEN is inclusive at both ends, which is what makes it feel safe, but
+        inclusivity is not the problem — the problem is that a date literal used
+        against a timestamp column denotes an instant, not a day. The query asks for
+        orders up to and including the first instant of the 31st.
+
+        The half-open form, >= start AND < next start, is correct regardless of
+        whether the column stores dates, seconds or microseconds, and it composes:
+        consecutive months tile the timeline with no gap and no overlap. There is no
+        equivalent guarantee for a BETWEEN written against an inclusive end bound,
+        because the correct literal depends on the column's precision.
+
+        A month that silently loses its last day is the kind of error that survives
+        for a long time. It understates every period by roughly one day in thirty,
+        consistently, so the series looks smooth and internally consistent — just
+        low.

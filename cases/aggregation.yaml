@@ -1,0 +1,164 @@
+- id: "05-count-star-vs-count-column"
+  title: "COUNT(*) where COUNT(column) was meant"
+  failure_class: "NULL handling in aggregates"
+  task: |
+    How many products have a known cost?
+  reference: |
+    SELECT COUNT(cost) AS products_with_known_cost
+    FROM products;
+  variants:
+    - sql: |
+        SELECT COUNT(*) AS products_with_known_cost
+        FROM products;
+      why_wrong: |
+        Four rather than three. Product 13 has a NULL cost and is counted anyway.
+
+        COUNT(*) counts rows. COUNT(expr) counts rows where expr is not NULL. They
+        coincide exactly when the column has no NULLs, which is why this bug survives
+        development and appears later, once real data arrives with gaps in it.
+
+        The question asked here is about known costs, so the NULL is not noise to be
+        tolerated — it is the thing being measured. Writing COUNT(*) answers a
+        different question, "how many products are there", and answers it correctly,
+        which is what makes the mistake hard to see in review.
+
+        The same asymmetry runs through the other aggregates: AVG, SUM, MIN and MAX
+        all skip NULLs, so AVG(cost) over these four rows divides by three, not four.
+        An analyst who expects NULL to behave as zero gets a mean that is too high and
+        no warning of it.
+
+- id: "07-average-at-the-wrong-grain"
+  title: "Average order value computed over items"
+  failure_class: "wrong grain"
+  task: |
+    What is the average value of a delivered order?
+  reference: |
+    WITH order_totals AS (
+        SELECT o.order_id,
+               SUM(i.quantity * i.unit_price) AS order_total
+        FROM orders o
+        JOIN order_items i ON i.order_id = o.order_id
+        WHERE o.status = 'delivered'
+        GROUP BY o.order_id
+    )
+    SELECT ROUND(AVG(order_total), 4) AS avg_order_value
+    FROM order_totals;
+  variants:
+    - sql: |
+        SELECT ROUND(AVG(i.quantity * i.unit_price), 4) AS avg_order_value
+        FROM orders o
+        JOIN order_items i ON i.order_id = o.order_id
+        WHERE o.status = 'delivered';
+      why_wrong: |
+        The variant averages line items, not orders. It answers "what is the average
+        value of a line on a delivered order", which is a real metric but not the one
+        requested, and it is smaller because orders containing several cheap lines
+        pull it down once per line rather than once per order.
+
+        Grain is decided by the GROUP BY, and the variant has none, so the grain is
+        whatever the join produced — one row per item. The reference establishes the
+        order grain first, in a CTE, and only then averages. That ordering is the
+        whole fix: aggregate to the grain the question is about, then apply the
+        statistic.
+
+        This is the error most likely to reach a slide unchallenged, because both
+        numbers are plausible, both are stable across reruns, and nothing about the
+        wrong one looks broken. It is caught by asking what one row of the input to
+        AVG represents, and noticing the answer is not "an order".
+
+- id: "08-filter-after-aggregation"
+  title: "Row filter left out, so HAVING counts the wrong rows"
+  failure_class: "predicate applied at the wrong stage"
+  task: |
+    Which customers have at least two delivered orders?
+  reference: |
+    SELECT o.customer_id,
+           COUNT(*) AS delivered_orders
+    FROM orders o
+    WHERE o.status = 'delivered'
+    GROUP BY o.customer_id
+    HAVING COUNT(*) >= 2
+    ORDER BY o.customer_id;
+  variants:
+    - sql: |
+        SELECT o.customer_id,
+               COUNT(*) AS delivered_orders
+        FROM orders o
+        GROUP BY o.customer_id
+        HAVING COUNT(*) >= 2
+        ORDER BY o.customer_id;
+      why_wrong: |
+        Customers 1 and 3 are wrongly included, and the counts reported for them are
+        not delivered-order counts at all.
+
+        Customer 1 has one delivered order and one cancelled one. Customer 3 has one
+        delivered and one pending. Both reach two only by counting orders the question
+        excludes. Customer 2, who genuinely has two delivered orders, is the only
+        correct row in the output — so the result is not empty or obviously broken,
+        just quietly padded.
+
+        WHERE and HAVING run at different stages: WHERE filters rows before grouping,
+        HAVING filters groups after. A predicate on a row attribute like status
+        belongs in WHERE. Moving row-level conditions after the aggregate means the
+        aggregate has already consumed rows that should never have entered it.
+
+        The column alias makes it worse. The output says delivered_orders, so a reader
+        downstream has no way to discover that the number counts cancellations too.
+
+- id: "11-average-of-averages"
+  title: "Averaging a column that is already an average"
+  failure_class: "non-composable statistic"
+  task: |
+    For each city, what is the average value of a delivered order?
+  reference: |
+    WITH order_totals AS (
+        SELECT c.city,
+               o.order_id,
+               SUM(i.quantity * i.unit_price) AS order_total
+        FROM orders o
+        JOIN customers c   ON c.customer_id = o.customer_id
+        JOIN order_items i ON i.order_id = o.order_id
+        WHERE o.status = 'delivered'
+        GROUP BY c.city, o.order_id
+    )
+    SELECT city,
+           ROUND(AVG(order_total), 4) AS avg_order_value
+    FROM order_totals
+    GROUP BY city
+    ORDER BY city;
+  variants:
+    - sql: |
+        WITH per_order AS (
+            SELECT c.city,
+                   o.order_id,
+                   AVG(i.quantity * i.unit_price) AS avg_line
+            FROM orders o
+            JOIN customers c   ON c.customer_id = o.customer_id
+            JOIN order_items i ON i.order_id = o.order_id
+            WHERE o.status = 'delivered'
+            GROUP BY c.city, o.order_id
+        )
+        SELECT city,
+               ROUND(AVG(avg_line), 4) AS avg_order_value
+        FROM per_order
+        GROUP BY city
+        ORDER BY city;
+      why_wrong: |
+        The mean is not composable. Averaging per-order averages gives every order
+        equal weight regardless of how many lines it contains, so a three-line order
+        counts the same as a one-line order and the city figure drifts away from the
+        true average.
+
+        Tashkent shows the effect clearly: order 1001 has three lines of very
+        different sizes, and collapsing it to its line-average before the city average
+        throws away the fact that it was a large order.
+
+        Sums compose and counts compose, which is why the correct route is to
+        reconstruct the statistic from components that do: total value and order
+        count, or as here, aggregate to order totals first and take a single mean at
+        the end.
+
+        The structural warning sign is an aggregate applied to a column produced by
+        another aggregate. It is occasionally deliberate — a median of medians
+        sometimes is — but it is never what you want by accident, and here it is
+        entirely accidental.
